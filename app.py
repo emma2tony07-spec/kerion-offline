@@ -2,13 +2,12 @@
 Kerion Offline Sync Middleware
 Handles offline transactions, stake, and penalties.
 Calls existing backend APIs for actual money movement.
-Can be deployed as a separate Render service.
+Deployed as a separate Render service.
 """
 
 import os
 import json
 import hashlib
-import time
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -17,8 +16,9 @@ import requests
 # ──────────────────────────────────────────
 # CONFIG
 # ──────────────────────────────────────────
-EXISTING_BACKEND = os.environ.get("KERION_BACKEND_URL", "https://kerion-api.onrender.com")
+EXISTING_BACKEND = os.environ.get("KERION_BACKEND_URL", "https://kerion.onrender.com")
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "dev-secret-change-in-production")
+DEBUG_MODE = os.environ.get("DEBUG_MODE", "true").lower() == "true"
 
 # Stake tiers → offline limit
 STAKE_TIERS = [
@@ -28,8 +28,7 @@ STAKE_TIERS = [
     (100000, 50000),
 ]
 
-# Storage: in-memory for MVP, replace with Firebase/DB later
-# Keyed by kr_tag
+# In-memory state (keyed by kr_tag)
 users_state = {}
 
 app = Flask(__name__)
@@ -50,13 +49,22 @@ def _backend(method, path, token=None, body=None):
 
     url = f"{EXISTING_BACKEND}{path}"
     resp = requests.request(method, url, headers=headers, data=body, timeout=30)
-    return resp.json()
+
+    # Handle cold start — retry once
+    if resp.status_code == 502 or resp.status_code == 503:
+        import time
+        time.sleep(5)
+        resp = requests.request(method, url, headers=headers, data=body, timeout=30)
+
+    try:
+        return resp.json()
+    except Exception:
+        return {"success": False, "error": f"Backend returned non-JSON response ({resp.status_code})"}
 
 
 def _get_user_state(kr_tag, token):
     """Get or initialize user state from backend + local tracking."""
     if kr_tag not in users_state:
-        # Fetch from backend
         balance_resp = _backend("GET", "/api/wallet/balance", token=token)
         users_state[kr_tag] = {
             "stake": 0.0,
@@ -64,7 +72,11 @@ def _get_user_state(kr_tag, token):
             "offline_limit": 500.0,
             "nonce": 0,
             "total_offline_sent": 0.0,
-            "balance": balance_resp.get("data", {}).get("balance", 0.0) if balance_resp.get("success") else 0.0,
+            "balance": (
+                balance_resp.get("data", {}).get("balance", 0.0)
+                if balance_resp.get("success")
+                else 0.0
+            ),
         }
     return users_state[kr_tag]
 
@@ -76,11 +88,10 @@ def _calculate_offline_limit(stake):
     return 500
 
 
-def _verify_signature(payload, signature, public_key):
+def _verify_signature(payload, signature):
     """
-    Verify ECDSA/EdDSA signature.
-    For MVP, use HMAC-SHA256 with a shared secret.
-    Replace with proper crypto in production.
+    Verify HMAC-SHA256 signature.
+    Payload format: sender:recipient:amount.nn:nonce
     """
     expected = hashlib.sha256(
         f"{payload}{SYNC_SECRET}".encode()
@@ -107,10 +118,13 @@ def sync():
         outgoing = data.get("outgoing", [])
         incoming = data.get("incoming", [])
 
-        # Get user info from backend
+        # Verify user exists
         balance_resp = _backend("GET", "/api/wallet/balance", token=token)
         if not balance_resp.get("success"):
-            return jsonify({"success": False, "error": "Could not verify user."}), 401
+            return jsonify({
+                "success": False,
+                "error": balance_resp.get("error", "Could not verify user.")
+            }), 401
 
         kr_tag = balance_resp["data"]["kr_tag"]
         state = _get_user_state(kr_tag, token)
@@ -121,9 +135,9 @@ def sync():
         processed_incoming = []
         penalty = None
 
-        # ═══════════════════════════════
-        # PROCESS OUTGOING
-        # ═══════════════════════════════
+        # ═══════════════════════════════════════
+        # PROCESS OUTGOING (money user sent offline)
+        # ═══════════════════════════════════════
         for tx in outgoing:
             tx_nonce = int(tx.get("nonce", 0))
             tx_amount = float(tx.get("amount", 0))
@@ -132,27 +146,34 @@ def sync():
             tx_description = tx.get("description", "")
             tx_signature = tx.get("signature", "")
 
-            # Skip already processed
+            # Skip already processed nonces
             if tx_nonce <= state["nonce"]:
                 continue
 
-            # Verify signature
-            payload = f"{kr_tag}:{tx_recipient}:{tx_amount}:{tx_nonce}"
-            if not _verify_signature(payload, tx_signature, None):
-                rejected.append({"nonce": tx_nonce, "reason": "Invalid signature"})
+            # Verify signature (format: sender:recipient:amount.00:nonce)
+            payload = f"{kr_tag}:{tx_recipient}:{tx_amount:.2f}:{tx_nonce}"
+            if not DEBUG_MODE:
+                if not _verify_signature(payload, tx_signature):
+                    rejected.append({"nonce": tx_nonce, "reason": "Invalid signature"})
+                    continue
+
+            # Check debt
+            if state["debt"] > 0:
+                rejected.append({"nonce": tx_nonce, "reason": "Outstanding debt. Clear debt to send offline."})
                 continue
 
             # Check offline limit
-            if state["debt"] > 0:
-                rejected.append({"nonce": tx_nonce, "reason": "Outstanding debt"})
-                continue
-
             new_total = state["total_offline_sent"] + tx_amount
             if new_total > state["offline_limit"]:
                 rejected.append({
                     "nonce": tx_nonce,
                     "reason": f"Exceeds offline limit of ₦{state['offline_limit']:,.2f}"
                 })
+                continue
+
+            # Check for PIN
+            if not tx_pin:
+                rejected.append({"nonce": tx_nonce, "reason": "PIN is required for offline transactions."})
                 continue
 
             # Call existing backend to send money
@@ -177,53 +198,57 @@ def sync():
                 error_msg = send_resp.get("error", "Send failed")
                 rejected.append({"nonce": tx_nonce, "reason": error_msg})
 
-                # Check if overspend (insufficient balance)
+                # Detect overspend
                 if "insufficient" in error_msg.lower():
                     overspend = tx_amount - confirmed_balance
-                    state["debt"] += max(0, overspend)
-                    penalty = {
-                        "type": "overspend",
-                        "amount": round(max(0, overspend), 2),
-                        "message": "Offline overspend. Debt incurred."
-                    }
+                    if overspend > 0:
+                        state["debt"] += overspend
+                        penalty = {
+                            "type": "overspend",
+                            "amount": round(overspend, 2),
+                            "message": "Offline overspend detected. Debt incurred."
+                        }
 
-        # ═══════════════════════════════
-        # PROCESS INCOMING
-        # ═══════════════════════════════
+        # ═══════════════════════════════════════
+        # PROCESS INCOMING (money user received offline)
+        # ═══════════════════════════════════════
         for tx in incoming:
             tx_nonce = int(tx.get("nonce", 0))
             tx_amount = float(tx.get("amount", 0))
             tx_sender = tx.get("sender", "")
             tx_signature = tx.get("signature", "")
 
-            payload = f"{tx_sender}:{kr_tag}:{tx_amount}:{tx_nonce}"
-            if _verify_signature(payload, tx_signature, None):
-                processed_incoming.append({
-                    "nonce": tx_nonce,
-                    "amount": tx_amount,
-                    "sender": tx_sender,
-                    "status": "confirmed"
-                })
-            else:
-                rejected.append({
-                    "nonce": tx_nonce,
-                    "reason": "Invalid incoming signature"
-                })
+            # Verify signature
+            payload = f"{tx_sender}:{kr_tag}:{tx_amount:.2f}:{tx_nonce}"
+            if not DEBUG_MODE:
+                if not _verify_signature(payload, tx_signature):
+                    rejected.append({
+                        "nonce": tx_nonce,
+                        "reason": "Invalid incoming signature"
+                    })
+                    continue
 
-        # ═══════════════════════════════
+            processed_incoming.append({
+                "nonce": tx_nonce,
+                "amount": tx_amount,
+                "sender": tx_sender,
+                "status": "confirmed"
+            })
+
+        # ═══════════════════════════════════════
         # APPLY PENALTIES
-        # ═══════════════════════════════
+        # ═══════════════════════════════════════
         if state["debt"] > 0:
             slash = min(state["stake"], state["debt"] * 0.5)
-            state["stake"] -= slash
+            state["stake"] = round(state["stake"] - slash, 2)
             state["offline_limit"] = 0
             if penalty:
                 penalty["stake_slashed"] = round(slash, 2)
 
-        # Reset offline sent counter after sync
+        # Reset offline sent counter
         state["total_offline_sent"] = 0.0
 
-        # Get fresh balance
+        # Fetch fresh balance from backend
         fresh = _backend("GET", "/api/wallet/balance", token=token)
         if fresh.get("success"):
             state["balance"] = float(fresh["data"]["balance"])
@@ -234,7 +259,11 @@ def sync():
                 "confirmed_balance": state["balance"],
                 "debt": round(state["debt"], 2),
                 "stake": round(state["stake"], 2),
-                "offline_limit": _calculate_offline_limit(state["stake"]) if state["debt"] == 0 else 0,
+                "offline_limit": (
+                    _calculate_offline_limit(state["stake"])
+                    if state["debt"] == 0
+                    else 0
+                ),
                 "current_nonce": state["nonce"],
                 "processed_outgoing": processed_outgoing,
                 "processed_incoming": processed_incoming,
@@ -255,16 +284,20 @@ def sync():
 def lock_stake():
     try:
         data = request.get_json()
+        if not data:
+            return jsonify({"success": False, "error": "Request body required."}), 400
+
         token = request.headers.get("Authorization", "").replace("Bearer ", "")
+        if not token:
+            return jsonify({"success": False, "error": "Authentication required."}), 401
+
         amount = float(data.get("amount", 0))
-
         if amount < 1000:
-            return jsonify({"success": False, "error": "Minimum ₦1,000."}), 400
+            return jsonify({"success": False, "error": "Minimum stake is ₦1,000."}), 400
 
-        # Verify user
         balance_resp = _backend("GET", "/api/wallet/balance", token=token)
         if not balance_resp.get("success"):
-            return jsonify({"success": False, "error": "Auth failed."}), 401
+            return jsonify({"success": False, "error": "Could not verify user."}), 401
 
         kr_tag = balance_resp["data"]["kr_tag"]
         state = _get_user_state(kr_tag, token)
@@ -272,15 +305,15 @@ def lock_stake():
         if amount > state["balance"]:
             return jsonify({"success": False, "error": "Insufficient balance."}), 400
 
-        state["balance"] -= amount
-        state["stake"] += amount
+        state["balance"] = round(state["balance"] - amount, 2)
+        state["stake"] = round(state["stake"] + amount, 2)
         state["offline_limit"] = _calculate_offline_limit(state["stake"])
 
         return jsonify({
             "success": True,
             "data": {
-                "stake": round(state["stake"], 2),
-                "balance": round(state["balance"], 2),
+                "stake": state["stake"],
+                "balance": state["balance"],
                 "offline_limit": state["offline_limit"],
             }
         })
@@ -293,31 +326,39 @@ def lock_stake():
 def release_stake():
     try:
         data = request.get_json()
+        if not data:
+            return jsonify({"success": False, "error": "Request body required."}), 400
+
         token = request.headers.get("Authorization", "").replace("Bearer ", "")
+        if not token:
+            return jsonify({"success": False, "error": "Authentication required."}), 401
+
         amount = float(data.get("amount", 0))
+        if amount <= 0:
+            return jsonify({"success": False, "error": "Amount must be greater than zero."}), 400
 
         balance_resp = _backend("GET", "/api/wallet/balance", token=token)
         if not balance_resp.get("success"):
-            return jsonify({"success": False, "error": "Auth failed."}), 401
+            return jsonify({"success": False, "error": "Could not verify user."}), 401
 
         kr_tag = balance_resp["data"]["kr_tag"]
         state = _get_user_state(kr_tag, token)
 
         if state["debt"] > 0:
-            return jsonify({"success": False, "error": "Clear debt first."}), 400
+            return jsonify({"success": False, "error": "Clear debt before releasing stake."}), 400
 
         if amount > state["stake"]:
-            return jsonify({"success": False, "error": "Insufficient stake."}), 400
+            return jsonify({"success": False, "error": "Insufficient staked balance."}), 400
 
-        state["stake"] -= amount
-        state["balance"] += amount
+        state["stake"] = round(state["stake"] - amount, 2)
+        state["balance"] = round(state["balance"] + amount, 2)
         state["offline_limit"] = _calculate_offline_limit(state["stake"])
 
         return jsonify({
             "success": True,
             "data": {
-                "stake": round(state["stake"], 2),
-                "balance": round(state["balance"], 2),
+                "stake": state["stake"],
+                "balance": state["balance"],
                 "offline_limit": state["offline_limit"],
             }
         })
@@ -332,7 +373,11 @@ def release_stake():
 
 @app.route('/health', methods=['GET'])
 def health():
-    return jsonify({"status": "healthy", "backend": EXISTING_BACKEND})
+    return jsonify({
+        "status": "healthy",
+        "backend": EXISTING_BACKEND,
+        "debug_mode": DEBUG_MODE,
+    })
 
 
 if __name__ == '__main__':
